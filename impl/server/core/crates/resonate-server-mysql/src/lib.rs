@@ -2841,10 +2841,11 @@ impl MysqlDb<'_> {
         let ph = |n: usize| -> String { vec!["?"; n].join(", ") };
         let n = ids.len();
 
-        // Find which of the given promises are expired and still pending
+        // Lock the candidates until commit: both the update and its cascade
+        // must apply only to promises this transaction actually expires.
         let expired_rows = {
             let sql = format!(
-                "SELECT id FROM promises WHERE id IN ({}) AND state = 'pending' AND timeout_at <= ? ORDER BY id",
+                "SELECT id FROM promises WHERE id IN ({}) AND state = 'pending' AND timeout_at <= ? ORDER BY id FOR UPDATE",
                 ph(n)
             );
             let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
@@ -4598,6 +4599,11 @@ impl MysqlDb<'_> {
             Some(_) => None,
         };
 
+        // Hold each queue's candidates through its update and side effects.
+        // An unlocked read can see an old row while a settlement, acquire or
+        // heartbeat holds its lock, then overwrite that operation after it commits.
+        // A locking read waits and rechecks the queue predicate instead.
+
         // Statement 1: Expire all pending promises with timeout_at <= time
         // (with resonate:target).
         //
@@ -4612,7 +4618,7 @@ impl MysqlDb<'_> {
                     "SELECT id FROM promises
                      WHERE state = 'pending' AND external AND timeout_at <= ?
                        AND (? IS NULL OR id = ?)
-                     ORDER BY id",
+                     ORDER BY id FOR UPDATE",
                 )
                 .bind(time)
                 .bind(id)
@@ -4656,7 +4662,7 @@ impl MysqlDb<'_> {
                     "SELECT id FROM promises
                      WHERE task_state = 'pending' AND retry_timeout_at IS NOT NULL AND retry_timeout_at <= ?
                        AND (? IS NULL OR id = ?)
-                     ORDER BY id",
+                     ORDER BY id FOR UPDATE",
                 )
                 .bind(time)
                 .bind(id)
@@ -4703,7 +4709,7 @@ impl MysqlDb<'_> {
                     "SELECT id FROM promises
                      WHERE task_state = 'acquired' AND lease_timeout_at IS NOT NULL AND lease_timeout_at <= ?
                        AND (? IS NULL OR id = ?)
-                     ORDER BY id",
+                     ORDER BY id FOR UPDATE",
                 )
                 .bind(time)
                 .bind(id)
