@@ -45,8 +45,9 @@ async fn blocked_on(c: &mut MySqlConnection, holder: u64, table: &str) -> u64 {
              JOIN performance_schema.data_locks l
                ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
              JOIN performance_schema.threads t ON t.THREAD_ID = w.REQUESTING_THREAD_ID
-             JOIN performance_schema.threads b ON b.THREAD_ID = w.BLOCKING_THREAD_ID
-             WHERE b.PROCESSLIST_ID = ? AND l.OBJECT_SCHEMA = DATABASE()
+             JOIN information_schema.innodb_trx b
+               ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID
+             WHERE b.trx_mysql_thread_id = ? AND l.OBJECT_SCHEMA = DATABASE()
                AND l.OBJECT_NAME = ?",
         )
         .bind(holder)
@@ -61,7 +62,8 @@ async fn blocked_on(c: &mut MySqlConnection, holder: u64, table: &str) -> u64 {
             Instant::now() < until,
             "no waiter on {table} held by {holder}"
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        // InnoDB refreshes innodb_trx only after 100 ms without a read.
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
