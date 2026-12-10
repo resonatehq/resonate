@@ -226,7 +226,11 @@ async fn three_servers_fire_each_deadline_once() {
     // And the split is the bucket split: each node fired exactly the ids its
     // view owns, no more, no fewer.
     let got: Vec<usize> = fires.iter().map(|f| f.load(Ordering::Relaxed)).collect();
-    assert_eq!(got, expected(&ids, &NAMES), "nodes must fire their own bucket");
+    assert_eq!(
+        got,
+        expected(&ids, &NAMES),
+        "nodes must fire their own bucket"
+    );
 
     // ─── Phase two: a node dies ─────────────────────────────────────────────
 
@@ -258,7 +262,11 @@ async fn three_servers_fire_each_deadline_once() {
         late.len(),
         "survivors did not fire everything"
     );
-    assert_eq!(got, expected(&late, live), "survivors must fire their own bucket");
+    assert_eq!(
+        got,
+        expected(&late, live),
+        "survivors must fire their own bucket"
+    );
     assert_eq!(
         fires[2].load(Ordering::Relaxed),
         0,

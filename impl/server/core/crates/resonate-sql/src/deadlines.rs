@@ -167,7 +167,11 @@ pub fn build(capacity: usize, wheel_refresh: u64, server: Weak<Server>) -> Deadl
                 // Only the deadlines this node owns enter the wheel. The
                 // others belong to peers, whose wheels hold them; a deadline
                 // nobody arms is what the sweep is for.
-                Ok(rows) => server.mine(rows).into_iter().map(scheduled_to_entry).collect(),
+                Ok(rows) => server
+                    .mine(rows)
+                    .into_iter()
+                    .map(scheduled_to_entry)
+                    .collect(),
                 Err(e) => {
                     tracing::warn!(error = %e, "Timer backfill failed; the sweep still covers it");
                     Vec::new()

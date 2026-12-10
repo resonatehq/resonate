@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::{Engine, Input, Outgoing, Output, Scheduled, Timeout};
 use async_trait::async_trait;
-use resonate_core::router::ResonateRouter;
 use resonate_core::roster::ResonateRoster;
+use resonate_core::router::ResonateRouter;
 use resonate_core::types::{
     ExecuteMsg, ExecuteMsgData, ExecuteMsgTask, Message, MessageHead, UnblockMsg, UnblockMsgData,
     UnblockMsgHead,
