@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::{Engine, Input, Outgoing, Output, Scheduled, Timeout};
 use async_trait::async_trait;
+use resonate_core::roster::ResonateRoster;
 use resonate_core::router::ResonateRouter;
 use resonate_core::types::{
     ExecuteMsg, ExecuteMsgData, ExecuteMsgTask, Message, MessageHead, UnblockMsg, UnblockMsgData,
@@ -16,7 +17,8 @@ use crate::deadlines::DeadlineTimer;
 use crate::metrics;
 
 /// What every server in this family is: an engine, a router to deliver through,
-/// a timer for the near future, and a sweep behind both.
+/// a timer for the near future, a sweep behind both — and, when the storage is
+/// shared, a roster that buckets the deadlines across the nodes holding it.
 ///
 /// Shared by `resonate-server-sqlite`, `-postgres` and `-mysql`, each of which
 /// builds one over its own engine. Not a contract anyone outside implements —
@@ -49,6 +51,18 @@ pub struct Server {
     /// worker outliving its server is a real condition at shutdown, whereas a
     /// server without a router was only ever an artifact of the wiring order.
     router: Arc<dyn ResonateRouter>,
+    /// The membership, when this server shares its storage with peers.
+    ///
+    /// `Some` is what buckets the deadlines: this node arms and fires only
+    /// the ones whose id hashes to it, so N nodes on one database run each
+    /// deadline once instead of N times. `None` — one node, or an engine with
+    /// storage of its own — arms everything, which is the same computation
+    /// the bucketing collapses to when the roster has no peers.
+    ///
+    /// A handle, not a dependency: the sweep stays global and `fire` stays
+    /// idempotent, so a wrong view costs duplicated work or a later fire,
+    /// never wrong state.
+    roster: Option<Arc<dyn ResonateRoster>>,
     /// The process-wide debug flag, which arrives at `init` because that is
     /// where every port receives it.
     ///
@@ -104,7 +118,12 @@ impl Server {
     /// `Arc` rather than `Self`, because the timer's callbacks point back here
     /// and so the handle has to exist before the value does. That cycle is this
     /// crate's own business; the composition root sees a `ResonateServer`.
-    pub fn new(connect: Connect, router: Arc<dyn ResonateRouter>, options: Options) -> Arc<Self> {
+    pub fn new(
+        connect: Connect,
+        router: Arc<dyn ResonateRouter>,
+        roster: Option<Arc<dyn ResonateRoster>>,
+        options: Options,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             timer: crate::deadlines::build(
                 options.wheel_capacity,
@@ -116,6 +135,7 @@ impl Server {
             engine: OnceLock::new(),
             connect: Mutex::new(Some(connect)),
             router,
+            roster,
             debug: AtomicBool::new(false),
             sweep: Mutex::new(None),
             shutdown: tokio::sync::watch::channel(false).0,
@@ -139,12 +159,40 @@ impl Server {
             .ok_or_else(|| Unavailable::new("server is not started"))
     }
 
+    /// The deadlines of `timeouts` this node owns.
+    ///
+    /// The bucket filter, applied where the deadlines enter the timer: the
+    /// backfill and the arm both come through here. Ownership is rendezvous
+    /// hashing over the roster — see [`crate::deadlines::owner`] — keyed on
+    /// `Timeout::id`, so a promise deadline and its task deadline land on the
+    /// same node. Without a roster nothing is filtered, which is the
+    /// single-node answer.
+    ///
+    /// A deadline dropped here is not lost. Its owner's timer holds it, and
+    /// the sweep — which no bucket owns — still finds it.
+    pub fn mine(&self, timeouts: Vec<Scheduled>) -> Vec<Scheduled> {
+        let Some(roster) = &self.roster else {
+            return timeouts;
+        };
+        let me = roster.me();
+        let peers = roster.peers();
+        if peers.is_empty() {
+            return timeouts;
+        }
+        timeouts
+            .into_iter()
+            .filter(|s| crate::deadlines::owner(s.timeout.id(), me, &peers) == me)
+            .collect()
+    }
+
     /// Hand the timer the deadlines a transition just armed.
     ///
     /// Cheap and lossy on purpose: a send onto a queue, no waiting, and a
     /// dropped batch costs latency rather than correctness — the durable row
     /// committed with the transition, and the sweep still finds it. The wheel
-    /// decides what is worth keeping, so everything is offered to it.
+    /// decides what is worth keeping, so everything is offered to it — after
+    /// [`Self::mine`] has had its say, so a node holds only the deadlines it
+    /// means to fire.
     pub fn arm(&self, timeouts: Vec<Scheduled>) {
         // Under the debug flag there is no timer to arm — it was never
         // started, because the clock belongs to the caller.
@@ -152,7 +200,7 @@ impl Server {
             return;
         }
         self.timer.merge(
-            timeouts
+            self.mine(timeouts)
                 .into_iter()
                 .map(crate::deadlines::scheduled_to_entry)
                 .collect(),
@@ -284,6 +332,14 @@ impl ResonateServer for Server {
             return Ok(());
         }
 
+        // The roster runs on wall time — a heartbeat that cannot wait for
+        // debug.tick — so it joins the timer and the sweep behind the same
+        // gate. Its peers are empty until it has heartbeated, and empty means
+        // everything is mine, so the buckets open up as the membership does.
+        if let Some(roster) = &self.roster {
+            roster.init(debug).await?;
+        }
+
         self.timer.init().await;
         let handle = tokio::spawn(crate::sweep::run(
             self.this.clone(),
@@ -309,6 +365,12 @@ impl ResonateServer for Server {
         let handle = self.sweep.lock().expect("sweep mutex").take();
         if let Some(handle) = handle {
             let _ = handle.await;
+        }
+        // Last, mirroring `init` in reverse: nothing the timer or the sweep
+        // do reads the membership, so ending the heartbeat after both have
+        // drained costs nothing.
+        if let Some(roster) = &self.roster {
+            roster.stop().await?;
         }
         Ok(())
     }

@@ -23,6 +23,75 @@ use resonate_timer_wheel::{Comparator, Timer};
 
 use crate::server::Server;
 
+// ─── Bucketing ───────────────────────────────────────────────────────────────
+
+/// Which member of the roster owns the deadline keyed on `id`.
+///
+/// Rendezvous hashing: every member scores itself against the id, and the
+/// highest score wins. Every member computing this from the same membership
+/// agrees on the winner, and removing one member moves only its own share —
+/// no ring, no buckets to repartition. The score is a hash of member then id,
+/// so the assignment is a uniform shuffle of the id space rather than a
+/// prefix split.
+///
+/// The id is hashed alone — not the deadline's kind — because a promise row
+/// and its task row are two deadlines on one id, and sending them to the same
+/// node halves the row that node's transactions touch.
+///
+/// With no peers every deadline is mine, which is the single-node answer and
+/// today's behaviour. The contract upstream of this function is weak: two
+/// members who disagree about the membership may both win one id, which costs
+/// a duplicated fire that row locks already resolve, and a member missing
+/// from the view costs its deadlines a wait for the sweep. Nothing here can
+/// write wrong state.
+pub fn owner<'a>(id: &str, me: &'a str, peers: &'a [String]) -> &'a str {
+    let mut best = me;
+    let mut best_score = score(me, id);
+    for peer in peers {
+        let s = score(peer, id);
+        if s > best_score {
+            best = peer;
+            best_score = s;
+        }
+    }
+    best
+}
+
+/// The score of one member for the deadline keyed on `id`.
+///
+/// Written out rather than borrowed: the whole point of the score is that
+/// every member computes the same winner, and std's `DefaultHasher` makes no
+/// promise its algorithm keeps across Rust releases. A rolling deploy that
+/// mixed builds would then disagree about owners — duplicated fires on one
+/// side, deadlines waiting for the sweep on the other, for as long as the
+/// mix lasted. These eleven constants are fixed forever, which buys
+/// agreement that does not depend on the build.
+///
+/// The hash itself is FNV-1a over the member, a `0xFF` separator (a byte no
+/// UTF-8 string contains, so `"a"`+`"bc"` and `"ab"`+`"c"` cannot collide),
+/// and the id — then splitmix64's finalizer. The finalizer is not optional:
+/// FNV-1a alone leaves sequential ids (`promise:1`, `promise:2`, …, the
+/// shape a deployment actually produces) visibly lopsided across members,
+/// and one member of three holding no bucket is exactly the imbalance the
+/// bucketing exists to prevent.
+fn score(member: &str, id: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for byte in member
+        .bytes()
+        .chain(std::iter::once(0xff))
+        .chain(id.bytes())
+    {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    // splitmix64 finalizer.
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ (hash >> 31)
+}
+
 /// The timer as this server instantiates it.
 pub type DeadlineTimer = Timer<Timeout, TimeoutComparator>;
 
@@ -95,7 +164,14 @@ pub fn build(capacity: usize, wheel_refresh: u64, server: Weak<Server>) -> Deadl
                 return Vec::new();
             };
             match engine.upcoming(room).await {
-                Ok(rows) => rows.into_iter().map(scheduled_to_entry).collect(),
+                // Only the deadlines this node owns enter the wheel. The
+                // others belong to peers, whose wheels hold them; a deadline
+                // nobody arms is what the sweep is for.
+                Ok(rows) => server
+                    .mine(rows)
+                    .into_iter()
+                    .map(scheduled_to_entry)
+                    .collect(),
                 Err(e) => {
                     tracing::warn!(error = %e, "Timer backfill failed; the sweep still covers it");
                     Vec::new()
@@ -115,4 +191,91 @@ pub fn build(capacity: usize, wheel_refresh: u64, server: Weak<Server>) -> Deadl
 /// right reading of a deadline before the epoch.
 pub fn scheduled_to_entry(s: Scheduled) -> resonate_timer_wheel::Timeout<Timeout> {
     resonate_timer_wheel::Timeout::new(s.at.max(0) as u64, s.timeout)
+}
+
+#[cfg(test)]
+mod bucket_tests {
+    use super::owner;
+
+    fn members() -> Vec<String> {
+        ["a".to_string(), "b".to_string(), "c".to_string()].into()
+    }
+
+    #[test]
+    fn a_member_with_no_peers_owns_every_deadline() {
+        for id in ["p:1", "p:2", "task:9", "schedule:nightly"] {
+            assert_eq!(owner(id, "a", &[]), "a");
+        }
+    }
+
+    #[test]
+    fn every_deadline_has_exactly_one_owner() {
+        let peers = members();
+        // A hundred ids across the four kinds a deployment actually holds.
+        let ids: Vec<String> = (0..25)
+            .flat_map(|i| {
+                [
+                    format!("promise:{i}"),
+                    format!("task:{i}"),
+                    format!("schedule:{i}"),
+                    format!("timer:{i}"),
+                ]
+            })
+            .collect();
+        for m in ["a", "b", "c"] {
+            for id in &ids {
+                // Every view names some member of the roster — never
+                // anything else, and never nothing.
+                assert!(
+                    ["a", "b", "c"].contains(&owner(id, m, &peers)),
+                    "owner of {id} seen from {m} is not a member"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_view_agrees_on_the_owner() {
+        let peers = members();
+        for i in 0..50 {
+            let id = &format!("p:{i}");
+            let seen: Vec<&str> = ["a", "b", "c"]
+                .iter()
+                .map(|m| owner(id, m, &peers))
+                .collect();
+            assert!(
+                seen.iter().all(|o| *o == seen[0]),
+                "views disagree on {id}: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deadline_moves_when_its_owner_leaves() {
+        let three = members();
+        let two = vec!["b".to_string(), "c".to_string()];
+        // Whatever `a` owned when it was present is not owned by `a` once it
+        // is gone — the whole point of the membership view.
+        for i in 0..50 {
+            let id = &format!("p:{i}");
+            if owner(id, "a", &three) == "a" {
+                assert_eq!(owner(id, "b", &two), owner(id, "c", &two));
+                assert_ne!(owner(id, "b", &two), "a");
+            }
+        }
+    }
+
+    #[test]
+    fn a_deadline_stays_put_when_an_unrelated_member_leaves() {
+        // The property rendezvous is chosen for: removing one member moves
+        // only its own share, so a membership change does not reshuffle the
+        // deadlines a node that stayed is holding in its wheel.
+        let two = vec!["a".to_string(), "b".to_string()];
+        for i in 0..50 {
+            let id = &format!("p:{i}");
+            if owner(id, "a", &members()) == "a" {
+                assert_eq!(owner(id, "a", &two), "a");
+            }
+        }
+    }
 }

@@ -348,6 +348,9 @@ async fn sqlite_backend() -> Backend {
             })
         }),
         router.clone(),
+        // No roster: the differential backends are single-node, every
+        // deadline is their own.
+        None,
         sql_options(),
     );
     server.init(true).await.expect("sqlite init");
@@ -387,6 +390,9 @@ async fn postgres_backend(url: String) -> Backend {
             })
         }),
         router.clone(),
+        // No roster: the differential backends are single-node, every
+        // deadline is their own.
+        None,
         sql_options(),
     );
     server.init(true).await.expect("postgres init");
@@ -415,6 +421,9 @@ async fn mysql_backend(url: String) -> Backend {
             })
         }),
         router.clone(),
+        // No roster: the differential backends are single-node, every
+        // deadline is their own.
+        None,
         sql_options(),
     );
     server.init(true).await.expect("mysql init");
