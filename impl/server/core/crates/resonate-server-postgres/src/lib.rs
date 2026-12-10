@@ -4695,6 +4695,240 @@ impl PostgresEngine {
     }
 }
 
+// ─── The roster ──────────────────────────────────────────────────────────────
+
+/// How often a node rewrites its `members` row (ms).
+const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
+/// How long since a row's last heartbeat before it stops counting as a peer
+/// (ms). Three missed heartbeats: a node that has merely paused between ticks
+/// stays in the view, a node that is gone leaves it.
+const HEARTBEAT_TTL_MS: i64 = 15_000;
+
+/// The membership, over the `members` table.
+///
+/// Each node rewrites its own row every `HEARTBEAT_INTERVAL_MS` and reads
+/// the rows with a fresh heartbeat in the same loop, so `peers` answers
+/// from a snapshot the loop keeps fresh — the port's promise that reading it
+/// costs no I/O, which is what lets the deadline bucketing ask it on the arm
+/// path. A failed read leaves the last snapshot in place, which is the
+/// contract: a stale view costs duplicated work or a later fire, never wrong
+/// state.
+///
+/// Nothing is forwarded on it. Storage is shared, so any node can answer any
+/// request — the routing answer is always "here" — and the roster exists to
+/// split work, not traffic.
+///
+/// The staleness test compares a peer's written `heartbeat_at` against this
+/// node's own clock, so the membership assumes roughly NTP-grade skew: a
+/// node whose clock runs more than the TTL behind the rest flaps out of the
+/// view and back, and its bucket churns with it. That is priced as
+/// duplicated work, not wrong state — but it is permanent while the skew
+/// lasts, so the clocks of nodes sharing a database are part of the
+/// deployment's job, like the database itself.
+pub struct MembersRoster {
+    /// Where to open the pool. The connection is `init`'s, like every other
+    /// port's resource.
+    url: String,
+    /// This node's name, the `members` row it owns. `configure` refuses to
+    /// build a roster without one, since two anonymous nodes would stand in
+    /// the same bucket.
+    name: String,
+    /// The externally reachable URL, carried in the row for whoever needs to
+    /// dial a peer.
+    addr: String,
+    /// The pool, once `init` has opened it.
+    pool: std::sync::OnceLock<PgPool>,
+    /// The other members believed live, kept by the heartbeat loop. `Arc`
+    /// because the loop owns a handle of its own — it is spawned from `init`,
+    /// which holds only `&self`, so nothing in the loop may borrow the roster.
+    peers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The heartbeat loop's switch and its handle, both set by `init`.
+    shutdown: std::sync::OnceLock<tokio::sync::watch::Sender<bool>>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The heartbeat cadence and the staleness bound, values so `init` runs
+    /// the loop the configuration asked for — and so a test can heartbeat
+    /// faster than the defaults.
+    heartbeat_interval: std::time::Duration,
+    heartbeat_ttl_ms: i64,
+}
+
+impl MembersRoster {
+    /// Build one. Nothing is connected and nothing is spawned — that is
+    /// `init`.
+    pub fn new(
+        url: String,
+        name: String,
+        addr: String,
+        heartbeat_interval_ms: u64,
+        heartbeat_ttl_ms: i64,
+    ) -> Self {
+        Self {
+            url,
+            name,
+            addr,
+            pool: std::sync::OnceLock::new(),
+            peers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            shutdown: std::sync::OnceLock::new(),
+            task: tokio::sync::Mutex::new(None),
+            heartbeat_interval: std::time::Duration::from_millis(heartbeat_interval_ms),
+            heartbeat_ttl_ms,
+        }
+    }
+
+    /// One heartbeat: take the row, then read the rest.
+    ///
+    /// The write first — a node that is slow to read should still be quick to
+    /// announce itself, and a fresh row it has not yet backed with a read
+    /// costs the other nodes nothing. A failed step leaves the previous
+    /// snapshot standing and is logged, never fatal: membership is a view.
+    ///
+    /// Free of `self` on purpose: the heartbeat loop owns these values so it
+    /// can be spawned, and this is the shape the loop calls.
+    async fn heartbeat(
+        pool: &PgPool,
+        name: &str,
+        addr: &str,
+        ttl_ms: i64,
+        peers: &std::sync::Mutex<Vec<String>>,
+    ) {
+        let now = util::system_time_ms();
+        let upsert = sqlx::query(
+            "INSERT INTO members (name, addr, heartbeat_at) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE
+             SET addr = EXCLUDED.addr, heartbeat_at = EXCLUDED.heartbeat_at",
+        )
+        .bind(name)
+        .bind(addr)
+        .bind(now)
+        .execute(pool)
+        .await;
+        if let Err(e) = upsert {
+            tracing::warn!(error = %e, "Membership heartbeat failed; keeping the last view");
+            return;
+        }
+        match sqlx::query_scalar::<_, String>(
+            "SELECT name FROM members WHERE name <> $1 AND heartbeat_at >= $2 ORDER BY name",
+        )
+        .bind(name)
+        .bind(now - ttl_ms)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(names) => {
+                *peers.lock().expect("roster peers mutex") = names;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Membership read failed; keeping the last view");
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl resonate_core::roster::ResonateRoster for MembersRoster {
+    /// Open the pool and start the heartbeat loop.
+    ///
+    /// Under the debug flag nothing starts: the clock belongs to the caller,
+    /// and a heartbeat is wall time all the way down. The peers stay empty,
+    /// which the bucketing reads as "everything is mine" — the same answer a
+    /// single node gives.
+    ///
+    /// The loop is owned by its captured values, not by a handle to `self`,
+    /// because a port's `init` takes `&self` and a task that held the roster
+    /// would keep it alive forever.
+    async fn init(&self, debug: bool) -> Result<(), resonate_core::Unavailable> {
+        if debug {
+            tracing::warn!("Debug mode — no membership heartbeat. Peers stay empty.");
+            return Ok(());
+        }
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO resonate, public")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&self.url)
+            .await
+            .map_err(|e| resonate_core::Unavailable::new(format!("cannot connect: {e}")))?;
+        self.pool
+            .set(pool.clone())
+            .map_err(|_| resonate_core::Unavailable::new("roster was already started"))?;
+
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let _ = self.shutdown.set(shutdown);
+
+        // One beat now, so the other nodes learn of this one within a
+        // heartbeat of its start instead of one interval later.
+        MembersRoster::heartbeat(
+            &pool,
+            &self.name,
+            &self.addr,
+            self.heartbeat_ttl_ms,
+            &self.peers,
+        )
+        .await;
+        let handle = tokio::spawn({
+            let pool = pool;
+            let name = self.name.clone();
+            let addr = self.addr.clone();
+            let ttl_ms = self.heartbeat_ttl_ms;
+            let peers = std::sync::Arc::clone(&self.peers);
+            let interval = self.heartbeat_interval;
+            let mut rx = rx;
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = rx.changed() => {
+                            tracing::info!("Membership heartbeat shutting down");
+                            return;
+                        }
+                    }
+                    MembersRoster::heartbeat(&pool, &name, &addr, ttl_ms, &peers).await;
+                }
+            }
+        });
+        *self.task.lock().await = Some(handle);
+        tracing::info!(
+            name = %self.name,
+            heartbeat_interval_ms = self.heartbeat_interval.as_millis() as u64,
+            "Membership heartbeat started"
+        );
+        Ok(())
+    }
+
+    /// End the heartbeat, then release the pool.
+    ///
+    /// The server calls this last, after the timer and the sweep have
+    /// drained, so nothing that reads the membership is still running.
+    async fn stop(&self) -> Result<(), resonate_core::Unavailable> {
+        if let Some(shutdown) = self.shutdown.get() {
+            let _ = shutdown.send(true);
+        }
+        let handle = self.task.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+        if let Some(pool) = self.pool.get() {
+            pool.close().await;
+        }
+        Ok(())
+    }
+
+    fn me(&self) -> &str {
+        &self.name
+    }
+
+    fn peers(&self) -> Vec<String> {
+        self.peers.lock().expect("roster peers mutex").clone()
+    }
+}
+
 // ─── The plugin ──────────────────────────────────────────────────────────────
 
 use resonate_plugin::{ConfigError, ResonateServer, ServerDependencies, ServerPlugin, Settings};
@@ -4753,6 +4987,21 @@ pub struct Config {
     /// this runs.
     #[serde(default = "default_sweep_interval")]
     pub sweep_interval: u64,
+
+    /// This node's name in the `members` table, unique among the nodes
+    /// sharing this database.
+    ///
+    /// Set it whenever more than one server points at one database. The name
+    /// is what deadline ownership is hashed against, so two nodes must not
+    /// share one: they would stand in the same bucket and fire each other's
+    /// deadlines, which row locks turn into duplicated work — tolerated, but
+    /// the very thing the roster is here to prevent.
+    ///
+    /// Empty — the default — is the single-node answer: no membership is
+    /// started and every deadline is this node's, which is what one node on
+    /// one database has always done.
+    #[serde(default)]
+    pub name: String,
 }
 
 fn default_preload_limit() -> u32 {
@@ -4786,6 +5035,7 @@ impl Default for Config {
             wheel_capacity: default_wheel_capacity(),
             wheel_refresh: default_wheel_refresh(),
             sweep_interval: default_sweep_interval(),
+            name: String::new(),
         }
     }
 }
@@ -4807,6 +5057,21 @@ fn configure(
         wheel_refresh: config.wheel_refresh,
         sweep_interval: config.sweep_interval,
     };
+    // A named node shares its database and buckets its deadlines across the
+    // membership; an anonymous one owns every deadline, which is what a
+    // single node on one database has always done.
+    let roster: Option<std::sync::Arc<dyn resonate_core::roster::ResonateRoster>> =
+        if config.name.is_empty() {
+            None
+        } else {
+            Some(std::sync::Arc::new(MembersRoster::new(
+                config.url.clone(),
+                config.name.clone(),
+                config.server_url.clone(),
+                HEARTBEAT_INTERVAL_MS,
+                HEARTBEAT_TTL_MS,
+            )))
+        };
     let open = config.clone();
     Ok(resonate_sql::server::Server::new(
         Box::new(move |debug| {
@@ -4828,6 +5093,7 @@ fn configure(
             })
         }),
         deps.router,
+        roster,
         options,
     ))
 }

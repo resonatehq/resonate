@@ -172,6 +172,23 @@ CREATE TABLE IF NOT EXISTS schedules (
 CREATE INDEX IF NOT EXISTS idx_schedules_next_run_at
   ON schedules (next_run_at ASC, id ASC);
 
+-- --- members ----------------------------------------------------------------
+-- One row per server process sharing this database. This is the roster's
+-- durable half: each node rewrites its own row on a heartbeat, and the rows
+-- with a fresh `heartbeat_at` are the membership. There is no deletion — a
+-- dead node's row simply goes stale and stops being a peer; if it comes back
+-- under the same name it takes its row up again.
+--
+-- `addr` is the externally reachable URL, carried for whoever needs to dial a
+-- peer. Nothing here forwards on it: storage is shared, so every request can
+-- be answered by the node that received it, and the roster exists to split
+-- work — deadline buckets — not traffic.
+CREATE TABLE IF NOT EXISTS members (
+  name         TEXT   PRIMARY KEY,
+  addr         TEXT   NOT NULL,
+  heartbeat_at BIGINT NOT NULL
+);
+
 -- --- promise → wire JSON -----------------------------------------------------
 -- An unblock message carries the settled promise, built here so the engine can
 -- return it from the statement that settled it. Field names and omissions match

@@ -5110,6 +5110,10 @@ fn configure(
             })
         }),
         deps.router,
+        // No roster: this server does not yet share its database across
+        // nodes, so every deadline is its own and the bucketing collapses
+        // to that.
+        None,
         options,
     ))
 }

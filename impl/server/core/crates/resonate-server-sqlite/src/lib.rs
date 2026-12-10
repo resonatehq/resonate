@@ -4447,6 +4447,9 @@ fn configure(
             })
         }),
         deps.router,
+        // One file, one node: there is no membership to discover and every
+        // deadline is its own.
+        None,
         options,
     ))
 }
