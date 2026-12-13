@@ -1,0 +1,6 @@
+{"state":{}}
+{"action":"invoke","args":[0,0,{"Acquire":0}],"state":{}}
+{"action":"invoke","args":[1,0,{"Acquire":0}],"state":{}}
+{"action":"respond","args":[1,0,"Conflict"],"state":{}}
+{"action":"invoke","args":[2,1,"Get"],"state":{}}
+{"action":"respond","args":[2,1,{"Read":"Acquired"}],"state":{}}

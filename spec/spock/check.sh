@@ -15,3 +15,23 @@ for suffix in '' _view; do
         exit 1
     fi
 done
+
+spock check Concurrent.spock --no-por
+expect_divergence() {
+    result=0
+    spock trace Concurrent.spock - --model "$model" >/dev/null 2>&1 || result=$?
+    if [ "$result" -ne 14 ]; then
+        echo "$model: expected $1 to diverge (14), got $result" >&2
+        exit 1
+    fi
+}
+for model in concurrent concurrent_view; do
+    for case in overlap pending delayed deadline; do
+        spock trace Concurrent.spock "histories/$case.jsonl" --model "$model"
+    done
+    expect_divergence nonoverlap < histories/nonoverlap.jsonl
+    sed 's/"Conflict"/{"Granted":1}/' histories/overlap.jsonl | expect_divergence double-grant
+    sed 's/\[1,1,{"Granted"/[1,0,{"Granted"/' histories/overlap.jsonl | expect_divergence wrong-participant
+    sed 's/"TimedOut"/"Pending"/' histories/deadline.jsonl | expect_divergence expired-read
+    sed 's/"Granted":1/"Granted":2/' histories/delayed.jsonl | expect_divergence rewritten-reply
+done

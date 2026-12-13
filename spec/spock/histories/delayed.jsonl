@@ -1,0 +1,9 @@
+{"state":{}}
+{"action":"invoke","args":[0,0,{"Acquire":0}],"state":{}}
+{"action":"tick","args":[],"state":{}}
+{"action":"tick","args":[],"state":{}}
+{"action":"invoke","args":[1,1,{"Acquire":1}],"state":{}}
+{"action":"respond","args":[1,1,{"Granted":2}],"state":{}}
+{"action":"invoke","args":[2,1,{"Fulfill":2}],"state":{}}
+{"action":"respond","args":[2,1,"Settled"],"state":{}}
+{"action":"respond","args":[0,0,{"Granted":1}],"state":{}}

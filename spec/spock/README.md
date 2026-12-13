@@ -1,8 +1,9 @@
 # Atomic Resonate in Spock
 
-Run `spec/spock/check.sh` with Spock 0.17.0. It checks all eight finite
+Run `spec/spock/check.sh` with Spock 0.17.0. It checks all eight atomic
 models without partial-order reduction, then replays the JSONL fixtures
 and requires a false success by a stale worker to diverge (exit 14).
+It then checks the two concurrent models and the histories below.
 For one model: `spock check spec/spock/Abstract.spock --model awaits --no-por`.
 
 This is a bounded translation of [the Lean machine](../spec/02-abstract),
@@ -42,3 +43,45 @@ safety properties: timestamps and deadline verdicts, task/promise consistency,
 lease and retry ownership, callback and outbox consistency, schedule progress
 on firing, immutable settlement and monotonic versions. They do not port the
 entire Lean catalogue or check liveness.
+
+## Concurrent histories
+
+`History.spock` tracks each operation separately from the participant who
+issued it. It is generic over request and reply types and knows nothing about
+Resonate. `Concurrent.spock` supplies the request alphabet and calls the same
+atomic actions as the standalone models. From this directory:
+
+```sh
+spock trace Concurrent.spock histories/overlap.jsonl --model concurrent
+spock trace Concurrent.spock histories/nonoverlap.jsonl --model concurrent  # expected exit 14
+```
+
+A history begins with `{"state":{}}`. Only these events are observed:
+
+- `invoke(id, participant, request)` reserves a fresh operation ID.
+- `tick()` advances the clock by one. Include each elapsed tick, even when
+  no request arrives. Applications may occur on either side of a tick.
+- `respond(id, participant, reply)` delivers the reply fixed at application.
+
+`apply(id)` is hidden. Spock searches for an instant between invocation and
+return to apply each completed call exactly once. It can also materialize an
+expired lease or promise via hidden `timeout`. Neither invocation nor return
+updates the server. A pending call can have taken effect or not; a match
+only explains the observed prefix. The empty observations deliberately
+avoid exposing the machine or guessing a linearization point.
+
+Both `concurrent` and `concurrent_view` start with runnable object 0 ready
+at version 0 and deadline 3. At most three single-use IDs (0–2) and two
+participants (0–1, also worker IDs) can issue task acquire (versions 0/1),
+task get, resolving fulfillment (versions 1/2) and promise get. Replies are
+projections, not wire envelopes. This is a bounded linearizability experiment,
+not a checker for arbitrary production histories. A request outside this
+alphabet or beyond these bounds cannot be judged by this model.
+
+| History | Expected observation |
+| --- | --- |
+| `overlap` | The second caller can win before the first returns a conflict. |
+| `nonoverlap` | The same conflict before the second invocation is impossible. |
+| `pending` | Two identical calls from one participant; the unanswered one must have acquired the task. |
+| `delayed` | Version 1 returns after lease takeover and fulfillment at version 2. |
+| `deadline` | A read spanning the deadline can return pending; a later read must see timeout. |
