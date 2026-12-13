@@ -1,0 +1,143 @@
+const MAT: Bool;
+
+use spock::Abstract as am {
+    const MATERIALIZE = MAT;
+}
+
+use spock::History::*;
+
+type Request =
+    | Acquire(Int)
+    | Get
+    | Fulfill(Int)
+    | PromiseGet
+
+type Reply =
+    | Granted(Int)
+    | Conflict
+    | Read(am::Task)
+    | Settled
+    | Verdict(am::Promise)
+
+struct Execution {
+    server: am::State,
+    history: History<Request, Reply>,
+}
+
+impl Execution {
+    action init() -> Execution {
+        let empty = am::State::init();
+        let server = empty.promise_create(0, am::Runnable, 3, 0);
+        Execution { server: server.reply(0), history: History::<Request, Reply>::empty() }
+    }
+
+    action invoke(self, id: Op, who: Participant, req: Request) -> Execution {
+        let history = self.history.invoke(id, who, req);
+        Self {
+            ..self,
+            history,
+        }
+    }
+
+    // Only the adapter sees the machine. Consume the atomic observation
+    // immediately: a later return must not consult a newer server state.
+    action handle(self, who: Participant, req: Request) -> (am::State, Reply) {
+        match req {
+            Acquire(v) => {
+                let r = self.server.acquire(0, v, who);
+                (r.reply(0), if r.status == 200 { Granted(r.objects[0].version) } else { Conflict })
+            },
+            Get => {
+                let r = self.server.task_get(0);
+                (r.reply(0), Read(r.observed_task))
+            },
+            Fulfill(v) => {
+                let r = self.server.fulfill(0, v, am::Resolved);
+                (r.reply(0), if r.status == 200 { Settled } else { Conflict })
+            },
+            PromiseGet => {
+                let r = self.server.promise_get(0);
+                (r.reply(0), Verdict(r.observed_promise))
+            },
+        }
+    }
+
+    action apply(self, id: Op) -> Execution {
+        let (who, req) = self.history.pending(id);
+        let (server, reply) = self.handle(who, req);
+        Self { server, history: self.history.applied(id, who, reply) }
+    }
+
+    action timeout(self) -> Execution {
+        let server = self.server.promise_timeout(0);
+        require server != self.server;
+        Self {
+            ..self,
+            server,
+        }
+    }
+
+    action respond(self, id: Op, who: Participant, reply: Reply) -> Execution {
+        let history = self.history.respond(id, who, reply);
+        Self {
+            ..self,
+            history,
+        }
+    }
+
+    // Enumerate only the response fixed at application, not the reply domain.
+    action deliver(self, id: Op) -> Execution {
+        require let Applied(who, reply) = self.history.calls[id];
+        self.respond(id, who, reply)
+    }
+
+    action tick(self) -> Execution {
+        let server = self.server.tick();
+        Self {
+            ..self,
+            server,
+        }
+    }
+
+    action next(self) -> Execution {
+        any {
+            self.tick(),
+            self.timeout(),
+            any id: Op {
+                self.apply(id),
+                self.deliver(id),
+                any who: Participant {
+                    any r in {Acquire(0), Acquire(1), Get, Fulfill(1), Fulfill(2), PromiseGet} {
+                        self.invoke(id, who, r)
+                    },
+                },
+            },
+        }
+    }
+
+    fn preserves(self, next: Execution) -> Bool {
+        self.server.preserves(next.server) && self.history.lifecycle(next.history)
+    }
+
+    fn consistent(self) -> Bool {
+        self.server.tasks() && self.server.promises()
+    }
+}
+
+model concurrent {
+    const MAT = true;
+    init = Execution::init;
+    next = Execution::next;
+    hidden = [
+        Execution::apply,
+        Execution::timeout,
+    ];
+    invariants = [Execution::consistent];
+    step_properties = [Execution::preserves];
+    deadlock = false;
+}
+
+model concurrent_view {
+    ..concurrent;
+    const MAT = false;
+}

@@ -1,0 +1,8 @@
+{"state":{"now":0}}
+{"action":"schedule_create","state":{"status":200,"next_run":1}}
+{"action":"tick","state":{"now":1}}
+{"action":"schedule_timeout","state":{"last_run":1,"next_run":2}}
+{"action":"schedule_delete","state":{"status":200,"next_run":-1}}
+{"action":"tick","state":{"now":2}}
+{"action":"tick","state":{"now":3}}
+{"action":"promise_get","args":[1],"state":{"status":200,"observed_promise":"TimedOut"}}

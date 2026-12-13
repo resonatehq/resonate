@@ -1,0 +1,63 @@
+// Operation identities are single-use, not participant slots. A participant
+// may have several outstanding calls, including identical requests.
+type Op = 0..=2;
+
+type Participant = 0..=1;
+
+type Phase<Q, R> =
+    | Unused
+    | Invoked(Participant, Q)
+    | Applied(Participant, R)
+    | Returned
+
+struct History<Q, R> {
+    calls: Map<Op, Phase<Q, R>>,
+}
+
+impl<Q, R> History<Q, R> {
+    fn empty() -> History<Q, R> {
+        History { calls: {i -> Unused for i: Op} }
+    }
+
+    action invoke(self, id: Op, who: Participant, req: Q) -> History<Q, R> {
+        require self.calls[id] == Unused;
+        Self {
+            ..self,
+            calls: self.calls.update(id, Invoked(who, req)),
+        }
+    }
+
+    action pending(self, id: Op) -> (Participant, Q) {
+        require let Invoked(who, req) = self.calls[id];
+        (who, req)
+    }
+
+    fn applied(self, id: Op, who: Participant, reply: R) -> History<Q, R> {
+        Self {
+            ..self,
+            calls: self.calls.update(id, Applied(who, reply)),
+        }
+    }
+
+    action respond(self, id: Op, who: Participant, reply: R) -> History<Q, R> {
+        require self.calls[id] == Applied(who, reply);
+        Self {
+            ..self,
+            calls: self.calls.update(id, Returned),
+        }
+    }
+
+    fn lifecycle(self, next: History<Q, R>) -> Bool {
+        all id: Op {
+            let a = self.calls[id];
+            let b = next.calls[id];
+            a == b
+            || match (a, b) {
+                (Unused, Invoked(_, _)) => true,
+                (Invoked(p, _), Applied(q, _)) => p == q,
+                (Applied(_, _), Returned) => true,
+                _ => false,
+            }
+        }
+    }
+}

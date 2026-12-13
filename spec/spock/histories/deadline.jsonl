@@ -1,0 +1,8 @@
+{"state":{}}
+{"action":"tick","args":[],"state":{}}
+{"action":"tick","args":[],"state":{}}
+{"action":"invoke","args":[0,0,"PromiseGet"],"state":{}}
+{"action":"tick","args":[],"state":{}}
+{"action":"respond","args":[0,0,{"Verdict":"Pending"}],"state":{}}
+{"action":"invoke","args":[1,1,"PromiseGet"],"state":{}}
+{"action":"respond","args":[1,1,{"Verdict":"TimedOut"}],"state":{}}
