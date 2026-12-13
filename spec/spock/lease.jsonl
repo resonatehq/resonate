@@ -1,0 +1,11 @@
+{"state":{"now":0}}
+{"action":"task_create","args":[0,0,3],"state":{"status":200}}
+{"action":"tick","state":{"now":1}}
+{"action":"heartbeat","args":[0,1,1],"state":{"status":200}}
+{"action":"tick","state":{"now":2}}
+{"action":"task_get","args":[0],"state":{"status":200,"observed_task":"Ready"}}
+{"action":"acquire","args":[0,1,1],"state":{"status":200}}
+{"action":"fulfill","args":[0,1,"Resolved"],"state":{"status":409}}
+{"action":"fulfill","args":[0,2,"Resolved"],"state":{"status":200}}
+{"action":"promise_settle","args":[0,"Canceled"],"state":{"status":200}}
+{"action":"promise_get","args":[0],"state":{"status":200,"observed_promise":"Resolved"}}

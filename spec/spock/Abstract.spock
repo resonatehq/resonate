@@ -1,0 +1,747 @@
+// Atomic machine from spec/02-abstract. Two IDs in one origin: the other
+// ID is the only possible callback, resume or fence target.
+const MATERIALIZE: Bool;
+
+type Id = 0..=1;
+
+type Version = 0..=2;
+
+type Kind =
+    | Internal
+    | External
+    | Timer
+    | Runnable
+
+type Promise =
+    | Missing
+    | Pending
+    | Resolved
+    | Rejected
+    | Canceled
+    | TimedOut
+
+type Task =
+    | Absent
+    | Ready
+    | Acquired
+    | Suspended
+    | Halted
+    | Fulfilled
+
+// -1 denotes an absent instant, owner or outbox entry.
+struct Object {
+    kind: Kind,
+    promise: Promise,
+    created: Int,
+    deadline: Int,
+    settled: Int,
+    callback: Bool,
+    listener: Bool,
+    task: Task,
+    version: Version,
+    owner: Int,
+    lease: Int,
+    retry: Int,
+    resumed: Bool,
+    execute: Int,
+    notified: Bool,
+}
+
+impl Object {
+    fn empty() -> Object {
+        Object {
+            kind: Internal,
+            promise: Missing,
+            created: -1,
+            deadline: -1,
+            settled: -1,
+            callback: false,
+            listener: false,
+            task: Absent,
+            version: 0,
+            owner: -1,
+            lease: -1,
+            retry: -1,
+            resumed: false,
+            execute: -1,
+            notified: false,
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.promise != Missing && self.promise != Pending
+    }
+
+    fn finish(self, result: Promise, at: Int) -> Object {
+        Self {
+            ..self,
+            promise: result,
+            settled: at,
+            task: if self.task == Absent { Absent } else { Fulfilled },
+            owner: -1,
+            lease: -1,
+            retry: -1,
+            resumed: false,
+        }
+    }
+
+    fn ready(self, due: Int) -> Object {
+        Self {
+            ..self,
+            task: Ready,
+            owner: -1,
+            lease: -1,
+            retry: due,
+        }
+    }
+
+    fn project(self, now: Int) -> Object {
+        if self.promise == Pending && self.deadline <= now {
+            self.finish(if self.kind == Timer { Resolved } else { TimedOut }, self.deadline)
+        } else if self.task == Acquired && self.lease <= now {
+            self.ready(self.lease)
+        } else {
+            self
+        }
+    }
+
+    fn create(self, k: Kind, now: Int, deadline: Int, delay: Int) -> Object {
+        let start = if deadline < now { deadline } else { now };
+        let o = Self {
+            ..self,
+            kind: k,
+            promise: Pending,
+            created: start,
+            deadline,
+            task: if k == Runnable { Ready } else { Absent },
+            retry: if k == Runnable { if delay > now { delay } else { now } } else { -1 },
+        };
+        if self.promise == Missing { o.project(now) } else { self }
+    }
+
+    fn claim(self, pid: Int, now: Int) -> Object {
+        Self {
+            ..self,
+            task: Acquired,
+            version: self.version + 1,
+            owner: pid,
+            lease: now + 2,
+            retry: -1,
+            resumed: false,
+        }
+    }
+
+    fn held(self, v: Version) -> Bool {
+        self.task == Acquired && self.version == v
+    }
+
+    fn resume(self, since: Int) -> Object {
+        if self.task == Suspended {
+            Self {
+                ..self.ready(since),
+                resumed: true,
+            }
+        } else if self.task == Fulfilled {
+            self
+        } else {
+            Self {
+                ..self,
+                resumed: true,
+            }
+        }
+    }
+
+    fn missing_task(self) -> Int {
+        if self.task == Absent { 404 } else { 409 }
+    }
+}
+
+struct State {
+    now: Int,
+    objects: Map<Id, Object>,
+    status: Int,
+    inner: Int,
+    observed_promise: Promise,
+    observed_task: Task,
+    next_run: Int,
+    last_run: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            objects: {i -> Object::empty() for i: Id},
+            status: 0,
+            inner: 0,
+            observed_promise: Missing,
+            observed_task: Absent,
+            next_run: -1,
+            last_run: -1,
+        }
+    }
+
+    fn reply(self, status: Int) -> State {
+        Self {
+            ..self,
+            status,
+            inner: 0,
+            observed_promise: Missing,
+            observed_task: Absent,
+        }
+    }
+
+    fn put(self, i: Id, o: Object) -> State {
+        Self {
+            ..self,
+            objects: self.objects.update(i, o),
+        }
+    }
+
+    fn read(self, i: Id) -> Object {
+        self.objects[i].project(self.now)
+    }
+
+    // An external read always returns the projection. Only the write-back
+    // depends on the discipline; new rows and explicit writes persist in both.
+    fn stored(self, i: Id, projection: Object) -> Object {
+        if MATERIALIZE || self.objects[i].promise == Missing { projection } else { self.objects[i] }
+    }
+
+    fn read_task(self, i: Id) -> Object {
+        if self.objects[i].task == Absent { self.objects[i] } else { self.read(i) }
+    }
+
+    action tick(self) -> State {
+        require self.now < 3;
+        Self {
+            ..self.reply(0),
+            now: self.now + 1,
+        }
+    }
+
+    action promise_get(self, i: Id) -> State {
+        let o = self.read(i);
+        Self {
+            ..self.put(i, self.stored(i, o)).reply(if o.promise == Missing { 404 } else { 200 }),
+            observed_promise: o.promise,
+        }
+    }
+
+    action promise_create(self, i: Id, k: Kind, deadline: Int, delay: Int) -> State {
+        self.put(i, self.stored(i, self.read(i)).create(k, self.now, deadline, delay)).reply(200)
+    }
+
+    fn settle(self, i: Id, result: Promise) -> State {
+        let o = self.read(i);
+        if result == Missing || result == Pending || result == TimedOut {
+            self.reply(400)
+        } else if o.promise == Missing {
+            self.reply(404)
+        } else {
+            self.put(
+                i,
+                if o.promise == Pending { o.finish(result, self.now) } else { self.stored(i, o) }
+            ).reply(200)
+        }
+    }
+
+    action promise_settle(self, i: Id, result: Promise) -> State {
+        self.settle(i, result)
+    }
+
+    action register_callback(self, i: Id, j: Id) -> State {
+        let a = self.read(i);
+        let b = self.read(j);
+        let s = self.put(i, self.stored(i, a)).put(j, self.stored(j, b));
+        if i == j {
+            self.reply(400)
+        } else if a.promise == Missing {
+            self.reply(404)
+        } else if a.kind == Internal || b.kind != Runnable {
+            s.reply(422)
+        } else if a.promise == Pending && b.promise == Pending {
+            s.put(
+                i,
+                Object {
+                    ..s.objects[i],
+                    callback: true,
+                }
+            ).reply(200)
+        } else {
+            s.reply(200)
+        }
+    }
+
+    action register_listener(self, i: Id) -> State {
+        let a = self.read(i);
+        let s = self.put(i, self.stored(i, a));
+        if a.promise == Missing {
+            s.reply(404)
+        } else if a.kind == Internal {
+            s.reply(422)
+        } else if a.promise == Pending {
+            s.put(
+                i,
+                Object {
+                    ..s.objects[i],
+                    listener: true,
+                }
+            ).reply(200)
+        } else {
+            s.reply(200)
+        }
+    }
+
+    action task_get(self, i: Id) -> State {
+        let o = self.read_task(i);
+        Self {
+            ..self.put(i, self.stored(i, o)).reply(if o.task == Absent { 404 } else { 200 }),
+            observed_task: o.task,
+        }
+    }
+
+    action task_create(self, i: Id, pid: Int, deadline: Int) -> State {
+        let o = self.read(i).create(Runnable, self.now, deadline, 0);
+        require o.task != Ready || o.version < 2;
+        let s = self.put(i, self.stored(i, o));
+        if o.kind != Runnable {
+            s.reply(422)
+        } else if o.task == Ready {
+            s.put(i, o.claim(pid, self.now)).reply(200)
+        } else {
+            s.reply(if o.task == Fulfilled { 200 } else { 409 })
+        }
+    }
+
+    action acquire(self, i: Id, v: Version, pid: Int) -> State {
+        let o = self.read_task(i);
+        require o.task != Ready || o.version != v || v < 2;
+        if o.task == Ready && o.version == v {
+            self.put(i, o.claim(pid, self.now)).reply(200)
+        } else {
+            self.put(i, self.stored(i, o)).reply(o.missing_task())
+        }
+    }
+
+    action heartbeat(self, i: Id, v: Version, pid: Int) -> State {
+        let o = self.read_task(i);
+        let renewed = if o.held(v) && o.owner == pid {
+            Object {
+                ..o,
+                lease: self.now + 2,
+            }
+        } else {
+            self.stored(i, o)
+        };
+        self.put(i, renewed).reply(200)
+    }
+
+    action release(self, i: Id, v: Version) -> State {
+        let o = self.read_task(i);
+        if o.held(v) {
+            self.put(i, o.ready(self.now)).reply(200)
+        } else {
+            self.put(i, self.stored(i, o)).reply(o.missing_task())
+        }
+    }
+
+    action fulfill(self, i: Id, v: Version, result: Promise) -> State {
+        let o = self.read_task(i);
+        if result == Missing || result == Pending || result == TimedOut {
+            self.reply(400)
+        } else if o.held(v) {
+            self.put(i, o.finish(result, self.now)).reply(200)
+        } else {
+            self.put(i, self.stored(i, o)).reply(o.missing_task())
+        }
+    }
+
+    action halt(self, i: Id) -> State {
+        let o = self.read_task(i);
+        if o.task == Absent || o.task == Fulfilled {
+            self.put(i, self.stored(i, o)).reply(o.missing_task())
+        } else {
+            self.put(
+                i,
+                Object {
+                    ..o,
+                    task: Halted,
+                    owner: -1,
+                    lease: -1,
+                    retry: -1,
+                }
+            ).reply(200)
+        }
+    }
+
+    action continue_task(self, i: Id) -> State {
+        let o = self.read_task(i);
+        if o.task == Halted {
+            self.put(i, o.ready(self.now)).reply(200)
+        } else {
+            self.put(i, self.stored(i, o)).reply(o.missing_task())
+        }
+    }
+
+    action suspend(self, i: Id, v: Version, j: Id) -> State {
+        let o = self.read_task(i);
+        let a = self.read(j);
+        let s = self.put(i, self.stored(i, o)).put(j, self.stored(j, a));
+        if i == j {
+            self.reply(400)
+        } else if !o.held(v) {
+            self.put(i, self.stored(i, o)).reply(o.missing_task())
+        } else if a.kind == Internal {
+            s.reply(422)
+        } else if a.done() {
+            s.put(
+                i,
+                Object {
+                    ..o,
+                    resumed: false,
+                }
+            ).reply(300)
+        } else {
+            s.put(
+                i,
+                Object {
+                    ..o,
+                    task: Suspended,
+                    owner: -1,
+                    lease: -1,
+                    resumed: false,
+                }
+            ).put(
+                j,
+                Object {
+                    ..s.objects[j],
+                    callback: true,
+                }
+            ).reply(200)
+        }
+    }
+
+    action fence(self, i: Id, v: Version, j: Id, create: Bool) -> State {
+        let o = self.read_task(i);
+        let s = self.put(i, self.stored(i, o));
+        let r = if create {
+            s.put(j, self.stored(j, self.read(j)).create(External, self.now, 3, 0)).reply(200)
+        } else {
+            s.settle(j, Resolved)
+        };
+        if i == j {
+            self.reply(400)
+        } else if !o.held(v) {
+            s.reply(o.missing_task())
+        } else {
+            Self {
+                ..r,
+                status: 200,
+                inner: r.status,
+            }
+        }
+    }
+
+    action promise_timeout(self, i: Id) -> State {
+        self.put(i, self.read(i)).reply(0)
+    }
+
+    action lease_timeout(self, i: Id) -> State {
+        self.put(i, self.read_task(i)).reply(0)
+    }
+
+    action drain_callback(self, i: Id) -> State {
+        let a = self.read(i);
+        let s = self.put(i, a).reply(0);
+        let j = 1 - i;
+        if a.done() && a.callback {
+            s.put(
+                i,
+                Object {
+                    ..a,
+                    callback: false,
+                }
+            ).put(j, self.read_task(j).resume(a.settled))
+        } else {
+            s
+        }
+    }
+
+    action drain_listener(self, i: Id) -> State {
+        let a = self.read(i);
+        let o = if a.done() && a.listener {
+            Object {
+                ..a,
+                listener: false,
+                notified: true,
+            }
+        } else {
+            a
+        };
+        self.put(i, o).reply(0)
+    }
+
+    action retry_timeout(self, i: Id) -> State {
+        let o = self.read_task(i);
+        if o.task == Ready && o.retry <= self.now {
+            let due = o.retry + 2 * ((self.now - o.retry) / 2 + 1);
+            self.put(
+                i,
+                Object {
+                    ..o,
+                    retry: due,
+                    execute: o.version,
+                }
+            ).reply(0)
+        } else {
+            self.reply(0)
+        }
+    }
+
+    action schedule_get(self) -> State {
+        self.reply(if self.next_run < 0 { 404 } else { 200 })
+    }
+
+    action schedule_create(self) -> State {
+        if self.next_run < 0 {
+            Self {
+                ..self.reply(200),
+                next_run: self.now + 1,
+            }
+        } else {
+            self.reply(200)
+        }
+    }
+
+    action schedule_delete(self) -> State {
+        Self {
+            ..self.reply(if self.next_run < 0 { 404 } else { 200 }),
+            next_run: -1,
+            last_run: -1,
+        }
+    }
+
+    // Unit cron, literal ID 1. All occurrences read the same pre-state;
+    // when absent, the last write wins (fireAll followed by applyAll).
+    action schedule_timeout(self) -> State {
+        let t = self.next_run;
+        if t >= 0 && t <= self.now {
+            let o = self.stored(1, self.read(1)).create(Runnable, self.now, self.now + 2, 0);
+            Self {
+                ..self.put(1, o).reply(0),
+                last_run: self.now,
+                next_run: self.now + 1,
+            }
+        } else {
+            self.reply(0)
+        }
+    }
+
+    action search(self) -> State {
+        self.reply(501)
+    }
+
+    fn promises(self) -> Bool {
+        all i: Id {
+            let o = self.objects[i];
+            o.created <= self.now
+            && o.created <= o.deadline
+            && (o.done() == (o.settled >= 0))
+            && (o.promise != Pending || o.created < o.deadline)
+            && (
+                !o.done()
+                || (o.created <= o.settled && o.settled <= self.now && o.settled <= o.deadline)
+            )
+            && (
+                !o.done() || o.settled != o.deadline
+                || o.promise == (if o.kind == Timer { Resolved } else { TimedOut })
+            )
+            && (o.promise != TimedOut || o.settled == o.deadline)
+        }
+    }
+
+    fn tasks(self) -> Bool {
+        all i: Id {
+            let o = self.objects[i];
+            ((o.kind == Runnable) == (o.task != Absent))
+            && ((o.task == Fulfilled) == (o.kind == Runnable && o.done()))
+            && ((o.task == Acquired) == (o.owner >= 0))
+            && ((o.task == Acquired) == (o.lease >= 0))
+            && ((o.task == Ready) == (o.retry >= 0))
+            && (o.task != Acquired || o.version > 0)
+            && (
+                !o.resumed
+                || (o.task != Fulfilled && o.task != Suspended && self.objects[1 - i].done())
+            )
+        }
+    }
+
+    fn obligations(self) -> Bool {
+        all i: Id {
+            let o = self.objects[i];
+            (!o.callback || (o.kind != Internal && self.objects[1 - i].kind == Runnable))
+            && (o.task != Suspended || self.objects[1 - i].callback)
+            && (!o.listener || o.kind != Internal)
+            && (!o.notified || (o.done() && !o.listener))
+            && (o.execute < 0 || (o.kind == Runnable && o.execute <= o.version))
+        }
+    }
+
+    fn schedule(self) -> Bool {
+        (self.next_run == -1 || (self.next_run > 0 && self.next_run <= self.now + 1))
+        && (
+            self.last_run == -1
+            || (
+                self.last_run <= self.now && self.next_run == self.last_run + 1
+                && self.objects[1].promise != Missing
+            )
+        )
+    }
+
+    fn preserves(self, next: State) -> Bool {
+        self.now <= next.now
+        && all i: Id {
+            let a = self.objects[i];
+            let b = next.objects[i];
+            (
+                a.promise == Missing
+                || (
+                    b.promise != Missing && a.kind == b.kind && a.created == b.created
+                    && a.deadline == b.deadline
+                )
+            )
+            && (!a.done() || (a.promise == b.promise && a.settled == b.settled))
+            && a.version <= b.version
+            && b.version <= a.version + 1
+            && (a.version == b.version || b.task == Acquired)
+            && (!a.notified || b.notified)
+            && a.execute <= b.execute
+        }
+    }
+
+    action workers(self) -> State {
+        any {
+            self.tick(),
+            self.promise_create(0, Runnable, 3, 1),
+            self.promise_get(0),
+            self.task_get(0),
+            self.lease_timeout(0),
+            self.retry_timeout(0),
+            self.halt(0),
+            self.continue_task(0),
+            any pid: Id {
+                self.task_create(0, pid, 3),
+                any v: Version { self.acquire(0, v, pid), self.heartbeat(0, v, pid) },
+            },
+            any v: Version { self.release(0, v), self.fulfill(0, v, Resolved) },
+            any p in {Resolved, Rejected, Canceled, TimedOut} {
+                self.promise_settle(0, p)
+            },
+        }
+    }
+
+    action awaits(self) -> State {
+        any {
+            self.tick(),
+            self.task_create(0, 0, 3),
+            self.register_callback(1, 0),
+            self.promise_get(1),
+            self.task_get(0),
+            self.register_listener(1),
+            self.drain_callback(1),
+            self.drain_listener(1),
+            self.promise_timeout(0),
+            self.promise_timeout(1),
+            self.promise_settle(1, Rejected),
+            self.halt(0),
+            self.continue_task(0),
+            any k in {Internal, External, Timer} {
+                self.promise_create(1, k, 2, 0)
+            },
+            any v: Version {
+                self.suspend(0, v, 1),
+                self.fence(0, v, 1, true),
+                self.fence(0, v, 1, false),
+                self.fulfill(0, v, Resolved),
+            },
+        }
+    }
+
+    action peers(self) -> State {
+        any i: Id {
+            self.task_create(i, i, 3),
+            self.suspend(i, 1, 1 - i),
+            self.register_callback(i, 1 - i),
+            self.drain_callback(i),
+            self.promise_settle(i, Resolved),
+            self.fulfill(i, 1, Rejected),
+            self.retry_timeout(i),
+            self.tick(),
+        }
+    }
+
+    action schedules(self) -> State {
+        any {
+            self.tick(),
+            self.promise_get(1),
+            self.schedule_get(),
+            self.schedule_create(),
+            self.schedule_delete(),
+            self.schedule_timeout(),
+            self.promise_create(1, Timer, 2, 0),
+            self.promise_timeout(1),
+            self.task_create(1, 0, 3),
+            self.retry_timeout(1),
+            self.search(),
+        }
+    }
+}
+
+model workers {
+    const MATERIALIZE = true;
+    init = State::init;
+    next = State::workers;
+    invariants = [
+        State::promises,
+        State::tasks,
+        State::obligations,
+        State::schedule,
+    ];
+    step_properties = [State::preserves];
+}
+
+model awaits {
+    ..workers;
+    next = State::awaits;
+}
+
+model schedules {
+    ..workers;
+    next = State::schedules;
+}
+
+model peers {
+    ..workers;
+    next = State::peers;
+}
+
+model workers_view {
+    ..workers;
+    const MATERIALIZE = false;
+}
+
+model awaits_view {
+    ..awaits;
+    const MATERIALIZE = false;
+}
+
+model schedules_view {
+    ..schedules;
+    const MATERIALIZE = false;
+}
+
+model peers_view {
+    ..peers;
+    const MATERIALIZE = false;
+}

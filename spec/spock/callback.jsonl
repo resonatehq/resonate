@@ -1,0 +1,11 @@
+{"state":{"now":0}}
+{"action":"task_create","args":[0,0,3],"state":{"status":200}}
+{"action":"fence","args":[0,1,1,true],"state":{"status":200,"inner":200}}
+{"action":"suspend","args":[0,1,1],"state":{"status":200}}
+{"action":"promise_settle","args":[1,"Rejected"],"state":{"status":200}}
+{"action":"task_create","args":[0,0,3],"state":{"status":409}}
+{"action":"drain_callback","args":[1],"state":{"status":0}}
+{"action":"task_get","args":[0],"state":{"status":200,"observed_task":"Ready"}}
+{"action":"task_create","args":[0,0,3],"state":{"status":200}}
+{"action":"suspend","args":[0,2,1],"state":{"status":300}}
+{"action":"fulfill","args":[0,2,"Resolved"],"state":{"status":200}}
