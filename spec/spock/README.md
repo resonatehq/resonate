@@ -85,3 +85,30 @@ alphabet or beyond these bounds cannot be judged by this model.
 | `pending` | Two identical calls from one participant; the unanswered one must have acquired the task. |
 | `delayed` | Version 1 returns after lease takeover and fulfillment at version 2. |
 | `deadline` | A read spanning the deadline can return pending; a later read must see timeout. |
+
+## Differential experiment
+
+Run `python3 spec/spock/differential.py` from the repository root with Go
+and Spock 0.17.0 on PATH. This opt-in comparison builds the existing
+`valid/porc/cmd/conccheck` in a temporary directory. It exits 1 on a
+verdict mismatch. Tool errors and inconclusive results abort the run rather
+than being counted as rejections. It is separate from `check.sh`.
+
+Each history is encoded twice. Porcupine receives a non-overlapping setup
+create, then call/return intervals; Spock starts with the same ready task
+and receives invocation and return events. Lowercase letters invoke, uppercase
+letters return, and `.` advances one tick. `A0` acquires at version 0, `F1`
+fulfills version 1, etc. The status tuple is in invocation order. Spock checks
+the grant version; Porcupine also gets the fixed worker and TTL fields.
+No call crosses a tick: `conccheck` assigns one `now` per operation.
+
+The corpus has 192 two-call cases at time zero (all four requests, both
+outcomes, all three interval orders up to renaming), 144 selected three-call
+cases and 24 deadline probes. Of the 360 histories, 248 overlap. Each runs
+under both read disciplines. These are generated observations, not captures.
+
+At base `5b1a3701`, the two models disagree on two histories in both modes:
+`aA..bB` with `A0 A1` returning `200 409`, and `A0 F1` returning `200 200`.
+Spock rejects both. The Go model permits skipping the background lease
+step, while Lean's `Object.project` applies `TaskObject.lapse` on every read.
+These differences are intentionally reported, not allowlisted.
