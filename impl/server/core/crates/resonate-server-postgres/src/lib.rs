@@ -2684,25 +2684,34 @@ const SETTLE_SELF: &str = "
 const SETTLE_FANOUT: &str = "
 suspended_awaiters AS (
   SELECT id, task_version, target FROM promises
-  WHERE id = ANY(:AWAITERS) AND task_state = 'suspended'
+  WHERE id = ANY(:AWAITERS)
+    AND state = 'pending'
+    AND timeout_at > :TIME
+    AND task_state = 'suspended'
 ),
 fanout AS (
   UPDATE promises q SET
     callbacks = CASE WHEN :FULFILLED THEN array_remove(q.callbacks, :AWAITED) ELSE q.callbacks END,
-    resumes = CASE WHEN q.id = ANY(:AWAITERS) AND NOT (q.resumes @> ARRAY[:AWAITED])
+    resumes = CASE WHEN q.id = ANY(:AWAITERS) AND q.state = 'pending' AND q.timeout_at > :TIME
+                     AND NOT (q.resumes @> ARRAY[:AWAITED])
                 THEN q.resumes || :AWAITED ELSE q.resumes END,
-    task_state = CASE WHEN q.id = ANY(:AWAITERS) AND q.task_state = 'suspended'
+    task_state = CASE WHEN q.id = ANY(:AWAITERS) AND q.state = 'pending' AND q.timeout_at > :TIME
+                        AND q.task_state = 'suspended'
                 THEN 'pending' ELSE q.task_state END,
-    retry_timeout_at = CASE WHEN q.id = ANY(:AWAITERS) AND q.task_state = 'suspended'
+    retry_timeout_at = CASE WHEN q.id = ANY(:AWAITERS) AND q.state = 'pending' AND q.timeout_at > :TIME
+                              AND q.task_state = 'suspended'
                 THEN :TIME + :TRT ELSE q.retry_timeout_at END,
-    lease_timeout_at = CASE WHEN q.id = ANY(:AWAITERS) AND q.task_state = 'suspended'
+    lease_timeout_at = CASE WHEN q.id = ANY(:AWAITERS) AND q.state = 'pending' AND q.timeout_at > :TIME
+                              AND q.task_state = 'suspended'
                 THEN NULL ELSE q.lease_timeout_at END,
-    ttl = CASE WHEN q.id = ANY(:AWAITERS) AND q.task_state = 'suspended'
+    ttl = CASE WHEN q.id = ANY(:AWAITERS) AND q.state = 'pending' AND q.timeout_at > :TIME
+                 AND q.task_state = 'suspended'
                 THEN NULL ELSE q.ttl END,
-    pid = CASE WHEN q.id = ANY(:AWAITERS) AND q.task_state = 'suspended'
+    pid = CASE WHEN q.id = ANY(:AWAITERS) AND q.state = 'pending' AND q.timeout_at > :TIME
+                 AND q.task_state = 'suspended'
                 THEN NULL ELSE q.pid END
   WHERE q.id <> :AWAITED
-    AND ( q.id = ANY(:AWAITERS)
+    AND ( (q.id = ANY(:AWAITERS) AND q.state = 'pending' AND q.timeout_at > :TIME)
           OR (:FULFILLED AND q.callbacks @> ARRAY[:AWAITED]) )
   RETURNING q.id
 ),
@@ -2792,8 +2801,12 @@ fulfilled_ids AS (
 -- marked_ready, aggregated: one awaiter may be woken by several expiring promises
 ready_agg AS (
   SELECT aw AS awaiter, array_agg(DISTINCT e.id) AS awaited_ids
-  FROM expired e CROSS JOIN LATERAL unnest(e.callbacks) aw
+  FROM expired e
+  CROSS JOIN LATERAL unnest(e.callbacks) aw
+  JOIN promises a ON a.id = aw
   WHERE aw NOT IN (SELECT id FROM fulfilled)
+    AND a.state = 'pending'
+    AND a.timeout_at > :TIME
   GROUP BY aw
 ),
 suspended_awaiters AS (

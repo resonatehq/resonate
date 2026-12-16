@@ -2550,19 +2550,35 @@ impl<'a> MysqlDb<'a> {
     fn resumption_enqueued(&self, awaited_id: &str, time: i64) -> StorageResult<()> {
         let trt = self.task_retry_timeout;
 
+        // Drop callbacks for awaiters that are already settled or past their
+        // own deadline at `time`: their own deadline owns them, and resuming
+        // them would emit an execute for an already-expired promise.
+        rt_block_on(
+            sqlx::query(
+                "DELETE c FROM callbacks c
+                 JOIN promises p ON p.id = c.awaiter_id
+                 WHERE c.awaited_id = ? AND (p.state != 'pending' OR p.timeout_at <= ?)",
+            )
+            .bind(awaited_id)
+            .bind(time)
+            .execute(self.tx().as_mut()),
+        )?;
+
         // Snapshot resumed tasks BEFORE marking callbacks ready. The task is
         // on the promise row now, so the join is to `promises`.
         let rows = rt_block_on(
             sqlx::query(
                 "SELECT p.id, p.task_version AS version FROM promises p
                  JOIN callbacks c ON c.awaiter_id = p.id
-                 WHERE c.awaited_id = ? AND c.ready = false AND p.task_state = 'suspended'",
+                 WHERE c.awaited_id = ? AND c.ready = false AND p.task_state = 'suspended'
+                   AND p.state = 'pending' AND p.timeout_at > ?",
             )
             .bind(awaited_id)
+            .bind(time)
             .fetch_all(self.tx().as_mut()),
         )?;
 
-        // Mark all callbacks for this promise as ready
+        // Mark remaining callbacks (live pending awaiters only) as ready
         rt_block_on(
             sqlx::query("UPDATE callbacks SET ready = true WHERE awaited_id = ?")
                 .bind(awaited_id)
@@ -2634,12 +2650,30 @@ impl<'a> MysqlDb<'a> {
             rt_block_on(q.execute(self.tx().as_mut()))?;
         }
 
+        // Drop callbacks for awaiters that are already settled or past their
+        // own deadline at `time`.
+        {
+            let sql = format!(
+                "DELETE c FROM callbacks c
+                 JOIN promises p ON p.id = c.awaiter_id
+                 WHERE c.awaited_id IN ({}) AND (p.state != 'pending' OR p.timeout_at <= ?)",
+                ph(n)
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in expired_ids {
+                q = q.bind(id.as_str());
+            }
+            q = q.bind(time);
+            rt_block_on(q.execute(self.tx().as_mut()))?;
+        }
+
         // Snapshot suspended tasks waiting on any expired promise (exclude newly-fulfilled tasks)
         let resumed_rows = {
             let sql = format!(
                 "SELECT p.id, p.task_version AS version FROM promises p
                  JOIN callbacks c ON c.awaiter_id = p.id
                  WHERE c.awaited_id IN ({}) AND c.ready = false AND p.task_state = 'suspended'
+                   AND p.state = 'pending' AND p.timeout_at > ?
                    AND p.id NOT IN ({})",
                 ph(n),
                 ph(n)
@@ -2648,6 +2682,7 @@ impl<'a> MysqlDb<'a> {
             for id in expired_ids {
                 q = q.bind(id.as_str());
             }
+            q = q.bind(time);
             for id in expired_ids {
                 q = q.bind(id.as_str());
             }
