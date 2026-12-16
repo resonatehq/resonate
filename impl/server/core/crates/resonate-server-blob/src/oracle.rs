@@ -2631,3 +2631,73 @@ mod determinism {
         );
     }
 }
+
+#[cfg(test)]
+mod search_cursor_tests {
+    use super::*;
+
+    fn req(kind: &str, data: serde_json::Value) -> RequestEnvelope {
+        RequestEnvelope {
+            kind: kind.to_string(),
+            head: RequestHead {
+                corr_id: "t".to_string(),
+                version: resonate_core::types::SUPPORTED_VERSIONS[0].to_string(),
+                auth: None,
+                debug_time: Some(1_700_000_000_000),
+            },
+            data,
+        }
+    }
+
+    #[test]
+    fn blob_oracle_search_cursor_past_end_returns_empty() {
+        let mut oracle = Oracle::new();
+        assert_eq!(
+            oracle
+                .apply(&req(
+                    "promise.create",
+                    json!({
+                        "id": "p1",
+                        "timeoutAt": 1_700_000_010_000i64,
+                        "param": {},
+                        "tags": { "resonate:target": "poll://any@w" }
+                    })
+                ))
+                .head
+                .status,
+            200
+        );
+        assert_eq!(
+            oracle
+                .apply(&req(
+                    "schedule.create",
+                    json!({
+                        "id": "s1",
+                        "cron": "* * * * *",
+                        "promiseId": "s1-{{.timestamp}}",
+                        "promiseTimeout": 10_000,
+                        "promiseParam": {},
+                        "promiseTags": { "resonate:target": "poll://any@w" }
+                    })
+                ))
+                .head
+                .status,
+            200
+        );
+
+        let p = oracle.apply(&req(
+            "promise.search",
+            json!({ "cursor": "z9", "limit": 10 }),
+        ));
+        assert!(p.data["promises"].as_array().unwrap().is_empty());
+
+        let t = oracle.apply(&req("task.search", json!({ "cursor": "z9", "limit": 10 })));
+        assert!(t.data["tasks"].as_array().unwrap().is_empty());
+
+        let s = oracle.apply(&req(
+            "schedule.search",
+            json!({ "cursor": "z9", "limit": 10 }),
+        ));
+        assert!(s.data["schedules"].as_array().unwrap().is_empty());
+    }
+}
