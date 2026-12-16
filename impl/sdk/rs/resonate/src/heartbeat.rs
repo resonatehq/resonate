@@ -1,5 +1,5 @@
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::send::{Sender, TaskRef};
@@ -71,7 +71,11 @@ impl AsyncHeartbeat {
     }
 
     /// Spawn the heartbeat loop if not already running.
-    fn ensure_loop_running(&self) {
+    ///
+    /// Callers must hold `self.active_tasks` while invoking this so `start`,
+    /// `stop`, and `shutdown` follow a single lock order (`active_tasks` ->
+    /// `handle`) and cannot race to abort a loop while a task is active.
+    fn ensure_loop_running_locked(&self) {
         let mut handle = self.handle.lock();
         if handle.is_some() {
             return;
@@ -87,23 +91,29 @@ impl AsyncHeartbeat {
             loop {
                 ticker.tick().await;
 
-                // Snapshot active tasks under lock
-                let tasks: Vec<TaskRef> = {
+                // Snapshot active tasks and group by origin: the server
+                // enforces that every task in a single `task.heartbeat`
+                // request belongs to the same origin (prefix before ':').
+                let batches: Vec<Vec<TaskRef>> = {
                     let map = active_tasks.lock();
-                    map.iter()
-                        .map(|(id, version)| TaskRef {
-                            id: id.clone(),
-                            version: *version,
-                        })
-                        .collect()
+                    let mut by_origin: BTreeMap<String, Vec<TaskRef>> = BTreeMap::new();
+                    for (id, version) in map.iter() {
+                        let origin = id.split_once(':').map(|(o, _)| o).unwrap_or(id);
+                        by_origin
+                            .entry(origin.to_string())
+                            .or_default()
+                            .push(TaskRef {
+                                id: id.clone(),
+                                version: *version,
+                            });
+                    }
+                    by_origin.into_values().collect()
                 };
 
-                if tasks.is_empty() {
-                    continue;
-                }
-
-                if let Err(e) = sender.task_heartbeat(&pid, tasks).await {
-                    tracing::warn!(error = %e, "heartbeat failed");
+                for tasks in batches {
+                    if let Err(e) = sender.task_heartbeat(&pid, tasks).await {
+                        tracing::warn!(error = %e, "heartbeat failed");
+                    }
                 }
             }
         }));
@@ -112,21 +122,15 @@ impl AsyncHeartbeat {
 
 impl Heartbeat for AsyncHeartbeat {
     fn start(&self, task_id: &str, task_version: i64) {
-        {
-            let mut map = self.active_tasks.lock();
-            map.insert(task_id.to_string(), task_version);
-        }
-        self.ensure_loop_running();
+        let mut map = self.active_tasks.lock();
+        map.insert(task_id.to_string(), task_version);
+        self.ensure_loop_running_locked();
     }
 
     fn stop(&self, task_id: &str) {
-        let is_empty = {
-            let mut map = self.active_tasks.lock();
-            map.remove(task_id);
-            map.is_empty()
-        };
-
-        if is_empty {
+        let mut map = self.active_tasks.lock();
+        map.remove(task_id);
+        if map.is_empty() {
             let mut handle = self.handle.lock();
             if let Some(h) = handle.take() {
                 h.abort();
@@ -135,7 +139,8 @@ impl Heartbeat for AsyncHeartbeat {
     }
 
     fn shutdown(&self) {
-        self.active_tasks.lock().clear();
+        let mut map = self.active_tasks.lock();
+        map.clear();
         let mut handle = self.handle.lock();
         if let Some(h) = handle.take() {
             h.abort();
@@ -364,16 +369,17 @@ mod tests {
             "should have sent at least one heartbeat"
         );
 
-        // Check the last heartbeat contains both tasks
-        let last_hb = heartbeats.last().unwrap();
-        assert_eq!(last_hb["pid"], "test-pid");
-
-        let tasks = last_hb["tasks"].as_array().unwrap();
-        assert_eq!(tasks.len(), 2);
-
-        let ids: Vec<&str> = tasks.iter().map(|t| t["id"].as_str().unwrap()).collect();
-        assert!(ids.contains(&"task-1"));
-        assert!(ids.contains(&"task-2"));
+        // Check every heartbeat carries the worker pid and both tracked tasks
+        // are heartbeated (grouped by origin).
+        let mut seen_ids = std::collections::HashSet::new();
+        for hb_req in &heartbeats {
+            assert_eq!(hb_req["pid"], "test-pid");
+            for task in hb_req["tasks"].as_array().unwrap() {
+                seen_ids.insert(task["id"].as_str().unwrap());
+            }
+        }
+        assert!(seen_ids.contains("task-1"));
+        assert!(seen_ids.contains("task-2"));
     }
 
     #[tokio::test]
