@@ -408,6 +408,60 @@ mod tests {
         assert_eq!(tasks[0]["id"], "task-2");
     }
 
+    #[tokio::test]
+    async fn heartbeat_groups_tasks_by_origin() {
+        let harness = TestHarness::new();
+        let hb = test_heartbeat(harness.build_sender());
+
+        hb.start("order-1", 1);
+        hb.start("order-1:0", 2);
+        hb.start("order-2", 3);
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        hb.shutdown();
+
+        let requests = harness.sent_requests_json().await;
+        let heartbeats: Vec<_> = requests
+            .iter()
+            .filter(|r| r["kind"] == "task.heartbeat")
+            .collect();
+        assert!(!heartbeats.is_empty(), "expected heartbeat requests");
+
+        let mut saw_order_1_batch = false;
+        let mut saw_order_2_batch = false;
+        for hb_req in &heartbeats {
+            let tasks = hb_req["tasks"].as_array().unwrap();
+            assert!(!tasks.is_empty());
+            let origins: std::collections::HashSet<&str> = tasks
+                .iter()
+                .map(|t| {
+                    let id = t["id"].as_str().unwrap();
+                    id.split_once(':').map(|(o, _)| o).unwrap_or(id)
+                })
+                .collect();
+            assert_eq!(
+                origins.len(),
+                1,
+                "heartbeat request mixed tasks from multiple origins: {tasks:?}"
+            );
+            let ids: Vec<&str> = tasks.iter().map(|t| t["id"].as_str().unwrap()).collect();
+            if ids.contains(&"order-1") && ids.contains(&"order-1:0") {
+                saw_order_1_batch = true;
+            }
+            if ids == vec!["order-2"] {
+                saw_order_2_batch = true;
+            }
+        }
+        assert!(
+            saw_order_1_batch,
+            "same-origin tasks order-1 and order-1:0 should be batched together"
+        );
+        assert!(
+            saw_order_2_batch,
+            "order-2 should be heartbeated separately"
+        );
+    }
+
     // ── NoopHeartbeat ──────────────────────────────────────────────
 
     #[test]
