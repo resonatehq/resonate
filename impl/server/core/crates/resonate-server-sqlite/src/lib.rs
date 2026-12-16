@@ -2445,7 +2445,19 @@ fn resumption_enqueued(
     exclude_fulfilled: Option<&[String]>,
 ) -> rusqlite::Result<()> {
     let tx = db.conn;
-    // Mark callbacks ready
+    // Drop callbacks for awaiters that are already settled or past their own
+    // deadline at `time`: their own deadline owns them, and resuming them
+    // would emit an execute for an already-expired promise.
+    tx.execute(
+        "DELETE FROM callbacks
+         WHERE awaited_id = ?1
+           AND awaiter_id IN (
+               SELECT id FROM promises WHERE state != 'pending' OR timeout_at <= ?2
+           )",
+        params![awaited_id, time],
+    )?;
+
+    // Mark remaining callbacks (live pending awaiters only) ready
     tx.execute(
         "UPDATE callbacks SET ready = true WHERE awaited_id = ?1",
         params![awaited_id],
