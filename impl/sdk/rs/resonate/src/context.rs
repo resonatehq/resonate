@@ -528,6 +528,11 @@ impl Context {
                 }
                 Err(e) => {
                     tracing::error!(task_id = %task.id, error = %e, "spawned task panicked");
+                    if first_err.is_none() {
+                        first_err = Some(Error::Application {
+                            message: format!("spawned task `{}` panicked: {}", task.id, e),
+                        });
+                    }
                 }
             }
         }
@@ -769,7 +774,10 @@ where
                 // Spawned sub-workflows may have remote todos even if the
                 // main function completed successfully.
                 if child_remote.is_empty() {
-                    let _ = effects.settle_promise(&task_id, &result).await;
+                    if let Err(e) = effects.settle_promise(&task_id, &result).await {
+                        let _ = tx.send(Err(duplicate_error(&e)));
+                        return Outcome::Done(Err(e));
+                    }
                     let _ = tx.send(result);
                     Outcome::Done(Ok(()))
                 } else {
