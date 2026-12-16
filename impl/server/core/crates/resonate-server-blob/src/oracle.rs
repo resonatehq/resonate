@@ -627,11 +627,13 @@ impl Oracle {
             .filter(|p| r.state.map(|s| p.state == s).unwrap_or(true))
             .collect();
         promises.sort_by(|a, b| a.id.cmp(&b.id));
-        let start = r
-            .cursor
-            .as_deref()
-            .and_then(|c| promises.iter().position(|p| p.id.as_str() > c))
-            .unwrap_or(0);
+        let start = match r.cursor.as_deref() {
+            Some(c) => promises
+                .iter()
+                .position(|p| p.id.as_str() > c)
+                .unwrap_or(promises.len()),
+            None => 0,
+        };
         let page: Vec<_> = promises.into_iter().skip(start).take(limit + 1).collect();
         let has_more = page.len() > limit;
         let result: Vec<_> = page.into_iter().take(limit).collect();
@@ -1534,11 +1536,13 @@ impl Oracle {
             .map(|(id, t)| Self::to_task_record(id, t))
             .collect();
         tasks.sort_by(|a, b| a.id.cmp(&b.id));
-        let start = r
-            .cursor
-            .as_deref()
-            .and_then(|c| tasks.iter().position(|t| t.id.as_str() > c))
-            .unwrap_or(0);
+        let start = match r.cursor.as_deref() {
+            Some(c) => tasks
+                .iter()
+                .position(|t| t.id.as_str() > c)
+                .unwrap_or(tasks.len()),
+            None => 0,
+        };
         let page: Vec<_> = tasks.into_iter().skip(start).take(limit + 1).collect();
         let has_more = page.len() > limit;
         let result: Vec<_> = page.into_iter().take(limit).collect();
@@ -1702,11 +1706,13 @@ impl Oracle {
             .map(|(id, s)| self.to_schedule_record(id, s))
             .collect();
         schedules.sort_by(|a, b| a.id.cmp(&b.id));
-        let start = r
-            .cursor
-            .as_deref()
-            .and_then(|c| schedules.iter().position(|s| s.id.as_str() > c))
-            .unwrap_or(0);
+        let start = match r.cursor.as_deref() {
+            Some(c) => schedules
+                .iter()
+                .position(|s| s.id.as_str() > c)
+                .unwrap_or(schedules.len()),
+            None => 0,
+        };
         let page: Vec<_> = schedules.into_iter().skip(start).take(limit + 1).collect();
         let has_more = page.len() > limit;
         let result: Vec<_> = page.into_iter().take(limit).collect();
@@ -2629,5 +2635,75 @@ mod determinism {
             vec!["o:root.c", "o:root.m", "o:root.z"],
             "preload must match the engines' ORDER BY id ASC"
         );
+    }
+}
+
+#[cfg(test)]
+mod search_cursor_tests {
+    use super::*;
+
+    fn req(kind: &str, data: serde_json::Value) -> RequestEnvelope {
+        RequestEnvelope {
+            kind: kind.to_string(),
+            head: RequestHead {
+                corr_id: "t".to_string(),
+                version: resonate_core::types::SUPPORTED_VERSIONS[0].to_string(),
+                auth: None,
+                debug_time: Some(1_700_000_000_000),
+            },
+            data,
+        }
+    }
+
+    #[test]
+    fn blob_oracle_search_cursor_past_end_returns_empty() {
+        let mut oracle = Oracle::new();
+        assert_eq!(
+            oracle
+                .apply(&req(
+                    "promise.create",
+                    json!({
+                        "id": "p1",
+                        "timeoutAt": 1_700_000_010_000i64,
+                        "param": {},
+                        "tags": { "resonate:target": "poll://any@w" }
+                    })
+                ))
+                .head
+                .status,
+            200
+        );
+        assert_eq!(
+            oracle
+                .apply(&req(
+                    "schedule.create",
+                    json!({
+                        "id": "s1",
+                        "cron": "* * * * *",
+                        "promiseId": "s1-{{.timestamp}}",
+                        "promiseTimeout": 10_000,
+                        "promiseParam": {},
+                        "promiseTags": { "resonate:target": "poll://any@w" }
+                    })
+                ))
+                .head
+                .status,
+            200
+        );
+
+        let p = oracle.apply(&req(
+            "promise.search",
+            json!({ "cursor": "z9", "limit": 10 }),
+        ));
+        assert!(p.data["promises"].as_array().unwrap().is_empty());
+
+        let t = oracle.apply(&req("task.search", json!({ "cursor": "z9", "limit": 10 })));
+        assert!(t.data["tasks"].as_array().unwrap().is_empty());
+
+        let s = oracle.apply(&req(
+            "schedule.search",
+            json!({ "cursor": "z9", "limit": 10 }),
+        ));
+        assert!(s.data["schedules"].as_array().unwrap().is_empty());
     }
 }
