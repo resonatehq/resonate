@@ -20,7 +20,9 @@ from typing import Any, cast
 
 import aiohttp
 import pytest
+from aiohttp import web
 
+from resonate.connections import sse
 from resonate.connections.http import HttpConnection
 from resonate.connections.sse import SSEConnection, SseFramer, _strip_data_prefix
 from resonate.retry import Backoff, ExponentialBackoff, NoBackoff
@@ -263,3 +265,132 @@ async def test_sse_read_stream_dispatches_framed_payloads_to_subscribers() -> No
 
     await src._read_stream(cast("Any", _Resp()))
     assert received == ["one", "two"]
+
+
+# ═══════════════════════════════════════════════════════════════
+#  The listener keeps running until stop
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_exponential_backoff_caps_instead_of_overflowing() -> None:
+    """A long outage must not end the ladder: ``2.0**1024`` overflows a float."""
+    backoff = ExponentialBackoff()
+    assert backoff.delay(1024) == 60.0
+    assert backoff.delay(10**6) == 60.0
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_request_has_no_total_limit_but_a_connect_limit() -> None:
+    """The default ``total=300`` would cut a healthy stream at 5 minutes."""
+    src = SSEConnection("http://localhost:8001", backoff=NoBackoff())
+    seen: list[aiohttp.ClientTimeout] = []
+
+    class _Recording:
+        def get(self, *_args: object, **kwargs: Any) -> object:
+            seen.append(kwargs["timeout"])
+            raise aiohttp.ClientConnectionError
+
+        async def close(self) -> None: ...
+
+    src._session = cast("Any", _Recording())
+    await src.start()
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if seen:
+            break
+    src._session = None
+    await src.stop()
+
+    assert seen
+    assert seen[0].total is None
+    assert seen[0].connect is not None
+
+
+@pytest.mark.asyncio
+async def test_sse_reconnects_after_a_timeout_while_connecting() -> None:
+    """A builtin ``TimeoutError`` is a lost connection, not the end of the task."""
+    sleeper = RecordingSleeper()
+    src = SSEConnection(
+        "http://localhost:8001",
+        backoff=ExponentialBackoff(initial=0.5, factor=2.0, max_delay=4.0),
+        sleeper=sleeper,
+    )
+
+    class _TimingOut:
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            raise TimeoutError
+
+        async def close(self) -> None: ...
+
+    src._session = cast("Any", _TimingOut())
+    await src.start()
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if len(sleeper.delays) >= 3:
+            break
+    handle = src._sse_handle
+    assert handle is not None
+    assert not handle.done()
+    src._session = None
+    await src.stop()
+
+    assert sleeper.delays[:3] == [0.5, 1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_sse_still_receives_a_message_after_a_stream_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Against a real local server, the first stream times out mid-read.
+
+    The listener must reconnect and receive the message on the second stream.
+    """
+    # Stand-in for aiohttp's default ``total=300``, shrunk so the test is fast.
+    monkeypatch.setattr(sse, "STREAM_TIMEOUT", aiohttp.ClientTimeout(total=0.2))
+
+    connections = {"n": 0}
+    release = asyncio.Event()
+
+    async def poll(request: web.Request) -> web.StreamResponse:
+        connections["n"] += 1
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        if connections["n"] > 1:
+            await resp.write(b"data: after-timeout\n\n")
+        # The first stream stays healthy but silent, so the client's timeout
+        # fires while it is reading the body.
+        await release.wait()
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/poll/{group}/{pid}", poll)
+    runner = web.AppRunner(app, shutdown_timeout=0.1)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = runner.addresses[0][1]
+
+    src = SSEConnection(f"http://127.0.0.1:{port}", backoff=NoBackoff())
+    got = asyncio.Event()
+    received: list[str] = []
+
+    def on_message(data: str) -> None:
+        received.append(data)
+        got.set()
+
+    src.recv(on_message)
+    try:
+        await src.start()
+        await asyncio.wait_for(got.wait(), timeout=1.0)
+        assert received == ["after-timeout"]
+        assert connections["n"] == 2
+
+        # ``stop`` still ends the listener at once, mid-stream.
+        handle = src._sse_handle
+        assert handle is not None
+        await asyncio.wait_for(src.stop(), timeout=0.5)
+        assert handle.done()
+    finally:
+        await src.stop()
+        release.set()
+        await runner.cleanup()
