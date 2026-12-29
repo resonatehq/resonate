@@ -92,7 +92,12 @@ class ExponentialBackoff(msgspec.Struct, frozen=True, kw_only=True):
     def delay(self, attempt: int) -> float:
         if attempt < 0:
             return self.initial
-        return min(self.initial * self.factor**attempt, self.max_delay)
+        try:
+            return min(self.initial * self.factor**attempt, self.max_delay)
+        except OverflowError:
+            # A float power overflows long before a connection should give up
+            # (``2.0**1024``); past that point the delay is the cap.
+            return self.max_delay
 
 
 class NoBackoff(msgspec.Struct, frozen=True, kw_only=True):

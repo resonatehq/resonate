@@ -40,6 +40,12 @@ UNICAST = "uni"
 #: Userinfo marking an address that reaches any one member of a group.
 ANYCAST = "any"
 
+#: Timeout for the long-lived stream request. No ``total``: aiohttp's default
+#: ``total=300`` also covers reading the body, so it would cut a healthy stream
+#: after 5 minutes. Establishing the connection stays bounded, so an
+#: unreachable host cannot hold the reconnect loop forever.
+STREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=30.0)
+
 
 def unicast(group: str, pid: str) -> str:
     """Mint the address that reaches one process alone.
@@ -239,7 +245,9 @@ class SSEConnection:
             while self._running:
                 try:
                     session = self._ensure_session()
-                    async with session.get(url, headers=headers) as resp:
+                    async with session.get(
+                        url, headers=headers, timeout=STREAM_TIMEOUT
+                    ) as resp:
                         if not (200 <= resp.status < 300):
                             delay = self._backoff.delay(attempt)
                             logger.warning(
@@ -257,7 +265,9 @@ class SSEConnection:
                         await self._read_stream(resp)
                 except asyncio.CancelledError:
                     raise
-                except aiohttp.ClientError as exc:
+                except (aiohttp.ClientError, TimeoutError) as exc:
+                    # A timeout while connecting or reading is a lost
+                    # connection too; it is not an ``aiohttp.ClientError``.
                     delay = self._backoff.delay(attempt)
                     logger.warning(
                         "SSE connection failed, retrying (backoff=%ss): %s",
